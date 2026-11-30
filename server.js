@@ -7,6 +7,8 @@
  */
 "use strict";
 
+const os = require("os");
+const { randomUUID } = require("crypto");
 const express = require("express");
 const yts = require("yt-search");
 const { execFile } = require("child_process");
