@@ -232,8 +232,10 @@ app.get("/api/video/download", async (req, res) => {
   // Only plain https files (no HLS/DASH manifests): "ext=mp4" alone also
   // matches HLS playlists, which are not real video files.
   // Format 18 = 360p mp4 with audio in ONE file -> small + fast, no ffmpeg.
+  // mp3: prefer ~96kbps audio (smaller file = faster download/send);
+  // fall back to bestaudio only if no <=110kbps stream exists.
   const formatArg = format === "mp3"
-    ? "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/bestaudio"
+    ? "bestaudio[ext=m4a][protocol=https][abr<=110]/bestaudio[protocol=https][abr<=110]/bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/bestaudio"
     : "18/best[ext=mp4][protocol=https][height<=480]/best[ext=mp4][protocol=https]/best[protocol=https]";
   const cacheKey = `${url}::${format}`;
 
