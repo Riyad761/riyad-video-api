@@ -145,6 +145,9 @@ function runYtDlp(url, formatArg, clientArgs, useCookies) {
       "--print", "%(title)s",
       "--no-warnings",
       "--js-runtimes", "deno",
+      // PO-token provider (bgutil, local server on 4416): helps flagged
+      // datacenter IPs pass YouTube bot checks. Harmless if not running.
+      "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
       ...(clientArgs || [])
     ];
     if (useCookies && hasCookies) args.push("--cookies", COOKIES_PATH);
@@ -253,6 +256,61 @@ app.get("/api/video/download", async (req, res) => {
 
 // Debug: shows which formats YouTube offers for a video.
 // Add &nocookies=1 to test without the cookies file.
+
+// ── file streaming (bot downloads the FILE from here) ──
+// googlevideo links are bound to this server's IP, so returning the raw
+// link to the bot fails with 403. Here extraction + googlevideo fetch
+// happen on this host; the finished file is cached 1h and served with
+// Range support, so the bot's probe + real download share one extraction.
+const FILE_CACHE_DIR = path.join(__dirname, "file-cache");
+const fileInflight = new Map();
+app.get("/api/video/file", async (req, res) => {
+  const link = String(req.query.link || "").trim();
+  const format = (req.query.format || "mp4").toLowerCase() === "mp3" ? "mp3" : "mp4";
+  if (!link) return res.status(400).json({ error: "link query param is required" });
+  const id = (link.match(/[\w-]{11}/) || ["video"])[0];
+  const filePath = path.join(FILE_CACHE_DIR, `${id}.${format}`);
+  try {
+    await fs.promises.mkdir(FILE_CACHE_DIR, { recursive: true });
+    let stat = await fs.promises.stat(filePath).catch(() => null);
+    if (!stat || stat.size === 0 || Date.now() - stat.mtimeMs > 60 * 60 * 1000) {
+      if (!fileInflight.has(filePath)) {
+        fileInflight.set(filePath, (async () => {
+          const formatArg = format === "mp3"
+            ? "bestaudio[ext=m4a][protocol=https][abr<=110]/bestaudio[protocol=https][abr<=110]/bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/bestaudio"
+            : "18/best[ext=mp4][protocol=https][height<=480]/best[ext=mp4][protocol=https]/best[protocol=https]";
+          const stdout = await resolveDownload(toUrl(link), formatArg);
+          const lines = String(stdout).trim().split(/\r?\n/).filter(Boolean);
+          const streamUrl = lines.find((l) => /^https?:\/\//.test(l));
+          const title = lines.find((l) => !/^https?:\/\//.test(l)) || "";
+          if (!streamUrl) throw new Error("yt-dlp returned no stream URL");
+          const response = await fetch(streamUrl, { signal: AbortSignal.timeout(120000) });
+          if (!response.ok || !response.body) throw new Error("stream fetch HTTP " + response.status);
+          const tmp = filePath + ".tmp";
+          const { Readable } = require("stream");
+          await new Promise((resolve, reject) => {
+            const out = fs.createWriteStream(tmp);
+            Readable.fromWeb(response.body).pipe(out);
+            out.once("finish", resolve);
+            out.once("error", reject);
+          });
+          await fs.promises.rename(tmp, filePath);
+          await fs.promises.writeFile(filePath + ".title", title).catch(() => {});
+        })().finally(() => fileInflight.delete(filePath)));
+      }
+      await fileInflight.get(filePath);
+      stat = await fs.promises.stat(filePath);
+    }
+    const title = await fs.promises.readFile(filePath + ".title", "utf8").catch(() => "");
+    if (title) res.setHeader("X-Video-Title", encodeURIComponent(title.trim()));
+    res.setHeader("Content-Type", format === "mp3" ? "audio/mpeg" : "video/mp4");
+    return res.sendFile(filePath);
+  } catch (err) {
+    console.error("[file] error:", err.message);
+    if (!res.headersSent) return res.status(502).json({ error: "download failed", detail: String(err.message).slice(0, 300) });
+  }
+});
+
 app.get("/api/video/formats", (req, res) => {
   const link = String(req.query.link || "").trim();
   if (!link) return res.status(400).json({ error: "link query param is required" });
