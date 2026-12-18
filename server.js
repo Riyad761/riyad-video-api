@@ -156,7 +156,7 @@ function runYtDlp(url, formatArg, clientArgs, useCookies) {
     execFile(
       "yt-dlp",
       args,
-      { timeout: 25000, maxBuffer: 1024 * 1024 * 5 },
+      { timeout: 90000, maxBuffer: 1024 * 1024 * 5 },
       (err, stdout, stderr) => {
         if (err) return reject(new Error(stderr || err.message));
         resolve(stdout);
@@ -181,21 +181,15 @@ const CLIENT_ATTEMPTS = [
 const COOKIE_PROBLEM_RE = /Sign in to confirm|page needs to be reloaded/i;
 
 async function resolveDownload(url, formatArg) {
-  // Race player clients in parallel: sequential attempts took up to
-  // 6 x 30s when YouTube blocks this IP ("Failed to extract any player
-  // response"). First success wins; fail fast if all fail.
-  const modes = hasCookies ? [true, false] : [false];
-  const attempts = [];
-  for (const useCookies of modes) {
-    for (const clientArgs of CLIENT_ATTEMPTS) {
-      attempts.push(runYtDlp(url, formatArg, clientArgs, useCookies));
-    }
-  }
+  // ONE attempt only: default player client + cookies. Measured
+  // 2026-12-19: racing 12 parallel yt-dlp on Render free CPU made every
+  // attempt hit the 25s timeout (502s); Oregon cookies work, SG cookies
+  // and no-cookie mode are bot-blocked. Single attempt, 90s budget.
   try {
-    return await Promise.any(attempts);
+    return await runYtDlp(url, formatArg, ["--no-check-formats"], hasCookies);
   } catch (err) {
-    const msgs = (err.errors || [err]).map((e) => String(e.message).slice(0, 160));
-    throw new Error(msgs[0] + " | attempts: " + msgs.length);
+    if (hasCookies) return runYtDlp(url, formatArg, ["--no-check-formats"], false);
+    throw err;
   }
 }
 
@@ -284,7 +278,7 @@ app.get("/api/video/file", async (req, res) => {
           const streamUrl = lines.find((l) => /^https?:\/\//.test(l));
           const title = lines.find((l) => !/^https?:\/\//.test(l)) || "";
           if (!streamUrl) throw new Error("yt-dlp returned no stream URL");
-          const response = await fetch(streamUrl, { signal: AbortSignal.timeout(120000) });
+          const response = await fetch(streamUrl, { signal: AbortSignal.timeout(180000), headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36", Accept: "*/*" } });
           if (!response.ok || !response.body) throw new Error("stream fetch HTTP " + response.status);
           const tmp = filePath + ".tmp";
           const { Readable } = require("stream");
@@ -319,7 +313,7 @@ app.get("/api/video/formats", (req, res) => {
   if (hasCookies && req.query.nocookies !== "1") args.push("--cookies", COOKIES_PATH);
   args.push(toUrl(link));
 
-  execFile("yt-dlp", args, { timeout: 25000, maxBuffer: 1024 * 1024 * 5 }, (err, stdout, stderr) => {
+  execFile("yt-dlp", args, { timeout: 90000, maxBuffer: 1024 * 1024 * 5 }, (err, stdout, stderr) => {
     const out = String(stdout || "");
     res.type("text/plain").send(
       err ? `ERROR:\n${String(stderr || err.message).slice(0, 1500)}` : out.slice(-3500)
