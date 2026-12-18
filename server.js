@@ -153,7 +153,7 @@ function runYtDlp(url, formatArg, clientArgs, useCookies) {
     execFile(
       "yt-dlp",
       args,
-      { timeout: 30000, maxBuffer: 1024 * 1024 * 5 },
+      { timeout: 25000, maxBuffer: 1024 * 1024 * 5 },
       (err, stdout, stderr) => {
         if (err) return reject(new Error(stderr || err.message));
         resolve(stdout);
@@ -166,8 +166,11 @@ function runYtDlp(url, formatArg, clientArgs, useCookies) {
 // can leave no usable formats, so start with yt-dlp's own defaults.
 const CLIENT_ATTEMPTS = [
   [],
+  ["--extractor-args", "youtube:player_client=android"],
+  ["--extractor-args", "youtube:player_client=ios"],
   ["--extractor-args", "youtube:player_client=web_safari"],
-  ["--extractor-args", "youtube:player_client=mweb"]
+  ["--extractor-args", "youtube:player_client=mweb"],
+  ["--extractor-args", "youtube:player_client=tv"]
 ];
 
 // Errors that mean "the cookies are the problem" -> other clients with the
@@ -175,41 +178,22 @@ const CLIENT_ATTEMPTS = [
 const COOKIE_PROBLEM_RE = /Sign in to confirm|page needs to be reloaded/i;
 
 async function resolveDownload(url, formatArg) {
-  // 1st pass: with cookies (if any). 2nd pass: without cookies, because
-  // stale/rotated cookies cause "The page needs to be reloaded" even for
-  // videos that would work fine anonymously.
+  // Race player clients in parallel: sequential attempts took up to
+  // 6 x 30s when YouTube blocks this IP ("Failed to extract any player
+  // response"). First success wins; fail fast if all fail.
   const modes = hasCookies ? [true, false] : [false];
-  let firstErr = null;
-  let lastErr = null;
-
+  const attempts = [];
   for (const useCookies of modes) {
     for (const clientArgs of CLIENT_ATTEMPTS) {
-      try {
-        return await runYtDlp(url, formatArg, clientArgs, useCookies);
-      } catch (e) {
-        // transient rate limit: one short retry with the same client
-        if (/429|Too Many Requests/i.test(e.message)) {
-          await new Promise((r) => setTimeout(r, 3000));
-          try {
-            return await runYtDlp(url, formatArg, clientArgs, useCookies);
-          } catch (e2) {
-            e = e2;
-          }
-        }
-        if (!firstErr) firstErr = e;
-        lastErr = e;
-        if (COOKIE_PROBLEM_RE.test(e.message)) {
-          console.warn(`[download] cookie problem (useCookies=${useCookies}):`, e.message.slice(0, 200));
-          break;
-        }
-      }
+      attempts.push(runYtDlp(url, formatArg, clientArgs, useCookies));
     }
   }
-
-  if (firstErr && lastErr && firstErr !== lastErr) {
-    throw new Error(`${firstErr.message}\n--- last attempt ---\n${lastErr.message}`);
+  try {
+    return await Promise.any(attempts);
+  } catch (err) {
+    const msgs = (err.errors || [err]).map((e) => String(e.message).slice(0, 160));
+    throw new Error(msgs[0] + " | attempts: " + msgs.length);
   }
-  throw firstErr || lastErr;
 }
 
 function toUrl(link) {
@@ -277,7 +261,7 @@ app.get("/api/video/formats", (req, res) => {
   if (hasCookies && req.query.nocookies !== "1") args.push("--cookies", COOKIES_PATH);
   args.push(toUrl(link));
 
-  execFile("yt-dlp", args, { timeout: 30000, maxBuffer: 1024 * 1024 * 5 }, (err, stdout, stderr) => {
+  execFile("yt-dlp", args, { timeout: 25000, maxBuffer: 1024 * 1024 * 5 }, (err, stdout, stderr) => {
     const out = String(stdout || "");
     res.type("text/plain").send(
       err ? `ERROR:\n${String(stderr || err.message).slice(0, 1500)}` : out.slice(-3500)
@@ -351,9 +335,16 @@ app.get("/api/social/file/:name", (req, res) => {
   });
 });
 
+let ytDlpVersion = "unknown";
+execFile("yt-dlp", ["--version"], { timeout: 10000 }, (err, stdout) => {
+  if (!err) ytDlpVersion = String(stdout).trim();
+  console.log("yt-dlp version:", ytDlpVersion);
+});
+
 app.get("/", (req, res) => {
   res.json({
     status: "ok",
+    ytDlpVersion,
     cookiesLoaded: hasCookies,
     endpoints: [
       "/api/video/search?songName=",
